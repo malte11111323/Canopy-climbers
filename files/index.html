@@ -1,0 +1,211 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Canopy Climbers</title>
+<style>
+html,body{margin:0;height:100%;overflow:hidden;background:#000;font-family:system-ui,sans-serif;color:#fff}
+canvas{display:block}
+#menu{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;background:rgba(10,25,15,.55)}
+#card{background:#12231a;border:2px solid #4c8a5a;border-radius:16px;padding:24px 32px;width:min(440px,90vw)}
+h1{margin:0 0 4px}label{display:block;margin:10px 0 3px;font-size:13px;opacity:.8}
+input,select{width:100%;padding:8px;border-radius:8px;border:0;box-sizing:border-box;font-size:16px}
+button{margin-top:16px;width:100%;padding:14px;font-size:18px;border:0;border-radius:10px;background:#3fb26a;color:#fff;cursor:pointer}
+button:disabled{background:#555}small{opacity:.7}.map{opacity:.5;font-size:13px}
+</style>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js"}}</script>
+</head><body>
+<div id="menu"><div id="card">
+<h1>Canopy Climbers</h1><small>Hand-locomotion VR for Meta Quest</small>
+<div id="stats" style="margin:10px 0"></div>
+<label>Username</label><input id="name" maxlength="16">
+<label>Skin colour</label>
+<select id="skin"><option value="#e0884a">Fox orange</option><option value="#5a9be0">Sky blue</option><option value="#c05ae0">Violet</option><option value="#e05a6a">Berry red</option><option value="#6ae07a">Leaf green</option><option value="#f0e060">Sun yellow</option></select>
+<label>Map</label><select id="map"><option>Forest</option></select>
+<div class="map">Snow, City, Mountain, Cave, Space: not built yet.</div>
+<label>Multiplayer server (empty = solo)</label><input id="srv">
+<button id="enter" disabled>Checking VR…</button>
+<small id="msg"></small>
+<p><small>Touch ANY surface with a hand and push/pull: your body moves the opposite way. Release to launch. A/X = jump. Right stick = snap turn. Collect coins for XP.</small></p>
+</div></div>
+<script type="module">
+import * as THREE from 'three';
+const ARM=1.6,HR=0.1,G=9.8,$=id=>document.getElementById(id);
+let save={name:'Player'+(100+Math.random()*900|0),xp:0,coins:0,skin:'#e0884a'};
+try{Object.assign(save,JSON.parse(localStorage.getItem('cc_save')||'{}'))}catch(e){}
+const store=()=>{try{localStorage.setItem('cc_save',JSON.stringify(save))}catch(e){}};
+const lvl=()=>1+Math.floor(Math.sqrt(save.xp/40));
+const showStats=()=>$('stats').textContent=`Level ${lvl()} · XP ${save.xp} · Coins ${save.coins}`;
+$('name').value=save.name;$('skin').value=save.skin;showStats();
+$('srv').value=(location.protocol==='https:'?'wss://':'ws://')+location.host;
+if(location.protocol==='file:')$('srv').value='';
+
+const renderer=new THREE.WebGLRenderer({antialias:true});
+renderer.setSize(innerWidth,innerHeight);renderer.setPixelRatio(1);
+renderer.xr.enabled=true;renderer.xr.setReferenceSpaceType('local-floor');
+document.body.appendChild(renderer.domElement);
+const scene=new THREE.Scene();scene.background=new THREE.Color(0x9fd0f0);scene.fog=new THREE.Fog(0x9fd0f0,25,120);
+const cam=new THREE.PerspectiveCamera(70,innerWidth/innerHeight,.05,300);
+const rig=new THREE.Group();rig.add(cam);scene.add(rig);rig.position.set(0,0.02,8);cam.position.set(0,1.6,0);
+scene.add(new THREE.HemisphereLight(0xcfe8ff,0x3a5a2a,1.1));
+const sun=new THREE.DirectionalLight(0xfff0d0,1.6);sun.position.set(30,50,20);scene.add(sun);
+
+// ---------- procedural textures ----------
+function tex(base,spk,rep){const c=document.createElement('canvas');c.width=c.height=128;const g=c.getContext('2d');g.fillStyle=base;g.fillRect(0,0,128,128);
+ for(let i=0;i<900;i++){g.fillStyle=spk[i%spk.length];g.globalAlpha=.35;g.fillRect(Math.random()*128,Math.random()*128,2+Math.random()*4,2+Math.random()*4)}
+ const t=new THREE.CanvasTexture(c);t.wrapS=t.wrapT=THREE.RepeatWrapping;t.repeat.set(rep,rep);t.colorSpace=THREE.SRGBColorSpace;return t}
+const grassT=tex('#3f7a32',['#2d5f25','#58a043','#6b8f2a'],70),rockT=tex('#7d7a74',['#5d5a55','#9b978f','#6e6a63'],4),barkT=tex('#6a4a2a',['#4a3219','#85602f'],1);
+
+// ---------- world + colliders ----------
+const colliders=[{min:new THREE.Vector3(-300,-10,-300),max:new THREE.Vector3(300,0,300)}];
+const ground=new THREE.Mesh(new THREE.PlaneGeometry(600,600),new THREE.MeshLambertMaterial({map:grassT}));ground.rotation.x=-Math.PI/2;scene.add(ground);
+const rockM=new THREE.MeshLambertMaterial({map:rockT});
+function addBox(x,y,z,w,h,d,mat=rockM){const m=new THREE.Mesh(new THREE.BoxGeometry(w,h,d),mat);m.position.set(x,y,z);scene.add(m);
+ colliders.push({min:new THREE.Vector3(x-w/2,y-h/2,z-d/2),max:new THREE.Vector3(x+w/2,y+h/2,z+d/2)});return m}
+let seed=7;const rnd=()=>(seed=(seed*16807)%2147483647)/2147483647;
+// trees (instanced)
+const NT=90,trunk=new THREE.InstancedMesh(new THREE.CylinderGeometry(.3,.4,6,8),new THREE.MeshLambertMaterial({map:barkT}),NT);
+const fol1=new THREE.InstancedMesh(new THREE.ConeGeometry(2.4,4.5,8),new THREE.MeshLambertMaterial({color:0x2f7a35}),NT);
+const fol2=new THREE.InstancedMesh(new THREE.ConeGeometry(1.7,3.5,8),new THREE.MeshLambertMaterial({color:0x3b9440}),NT);
+const M=new THREE.Matrix4(),Q=new THREE.Quaternion(),S=new THREE.Vector3(1,1,1);
+for(let i=0;i<NT;i++){let x,z;do{const a=rnd()*6.283,r=9+rnd()*48;x=Math.cos(a)*r;z=Math.sin(a)*r-5}while(Math.hypot(x,z-8)<7||Math.hypot(x,z+22)<8);
+ const s=.8+rnd()*.6;S.set(s,s,s);
+ trunk.setMatrixAt(i,M.compose(new THREE.Vector3(x,3*s,z),Q,S));
+ fol1.setMatrixAt(i,M.compose(new THREE.Vector3(x,6.8*s,z),Q,S));fol2.setMatrixAt(i,M.compose(new THREE.Vector3(x,9.2*s,z),Q,S));
+ colliders.push({min:new THREE.Vector3(x-.38*s,0,z-.38*s),max:new THREE.Vector3(x+.38*s,6*s,z+.38*s)});
+ // low branch platform for climbing
+ if(i%3==0)addBox(x+1,2.6*s,z,1.6,.2,.8,new THREE.MeshLambertMaterial({map:barkT}))}
+scene.add(trunk,fol1,fol2);
+// rocks
+for(let i=0;i<26;i++){const a=rnd()*6.283,r=6+rnd()*40,w=1+rnd()*2.5,h=.8+rnd()*2.5;const x=Math.cos(a)*r,z=Math.sin(a)*r+4;if(Math.hypot(x,z-8)>5)addBox(x,h/2,z,w,h,w*(.7+rnd()*.6))}
+// cliff ring
+[[0,-70,140,6],[0,70,140,6],[-70,0,6,140],[70,0,6,140]].forEach(([x,z,w,d])=>addBox(x,15,z,w,30,d));
+// climbing tower with ledges and a summit
+addBox(0,10,-22,3,20,3);addBox(0,20.3,-22,9,.6,9);
+for(let i=0;i<8;i++){const a=i*1.2;addBox(Math.cos(a)*2.6,1.5+i*2.2,-22+Math.sin(a)*2.6,1.2,.25,1.2)}
+// stepping stones
+for(let i=0;i<7;i++)addBox(-12+i*2.2,.5+i*.9,-5-i*1.5,1.6,1+i*1.8,1.6);
+
+// ---------- coins ----------
+const coinGeo=new THREE.TorusGeometry(.22,.07,8,16),coinMat=new THREE.MeshLambertMaterial({color:0xffd23a,emissive:0x6a4a00});
+const coins=[];const cpos=[[0,21.4,-22],[3,21.4,-24],[-3,21.4,-20]];
+for(let i=0;i<7;i++)cpos.push([-12+i*2.2,2+i*.9+(i*1.8)/1,-5-i*1.5].map((v,k)=>k==1?1.2+i*.9+i*1.8:v));
+for(let i=0;i<8;i++){const a=i*1.2;cpos.push([Math.cos(a)*2.6,2.4+i*2.2,-22+Math.sin(a)*2.6])}
+for(let i=0;i<22;i++){const a=rnd()*6.283,r=5+rnd()*35;cpos.push([Math.cos(a)*r,1.1,Math.sin(a)*r+4])}
+cpos.forEach(p=>{const m=new THREE.Mesh(coinGeo,coinMat);m.position.set(...p);scene.add(m);coins.push({m,t:0})});
+
+// ---------- audio ----------
+let ac;function beep(f,d=.12,type='sine',v=.15){if(!ac)return;const o=ac.createOscillator(),g=ac.createGain();o.type=type;o.frequency.value=f;g.gain.value=v;g.gain.exponentialRampToValueAtTime(.001,ac.currentTime+d);o.connect(g).connect(ac.destination);o.start();o.stop(ac.currentTime+d)}
+function music(){if(!ac)return;const n=[261,329,392,329,293,349,440,349];let i=0;setInterval(()=>beep(n[i++%8]/2,.8,'triangle',.04),900)}
+
+// ---------- wrist HUD ----------
+const hc=document.createElement('canvas');hc.width=256;hc.height=128;const hctx=hc.getContext('2d'),hudT=new THREE.CanvasTexture(hc);
+const hud=new THREE.Mesh(new THREE.PlaneGeometry(.12,.06),new THREE.MeshBasicMaterial({map:hudT}));hud.rotation.x=-Math.PI/2;hud.position.set(0,.03,.05);
+function drawHud(){hctx.fillStyle='#0b1a10';hctx.fillRect(0,0,256,128);hctx.fillStyle='#fff';hctx.font='bold 34px sans-serif';hctx.fillText('Lv '+lvl()+'  XP '+save.xp,12,50);hctx.fillStyle='#ffd23a';hctx.fillText('Coins '+save.coins,12,100);hudT.needsUpdate=true}drawHud();
+
+// ---------- hands ----------
+const handMat=new THREE.MeshLambertMaterial({color:save.skin});
+const hands=[0,1].map(i=>{const grip=renderer.xr.getControllerGrip(i);rig.add(grip);
+ const h={grip,gp:null,side:'',prev:null,touch:false,snap:false,jump:false,mesh:new THREE.Mesh(new THREE.SphereGeometry(.09,16,12),handMat),pos:new THREE.Vector3()};h.mesh.visible=false;scene.add(h.mesh);
+ grip.addEventListener('connected',e=>{h.gp=e.data.gamepad;h.side=e.data.handedness;if(h.side==='left')grip.add(hud)});
+ grip.addEventListener('disconnected',()=>{h.gp=null;h.prev=null});return h});
+
+// ---------- collision ----------
+const _c=new THREE.Vector3();
+function collide(p,r){let out=null;
+ for(const b of colliders){
+  if(p.x<b.min.x-r||p.x>b.max.x+r||p.y<b.min.y-r||p.y>b.max.y+r||p.z<b.min.z-r||p.z>b.max.z+r)continue;
+  _c.set(Math.min(Math.max(p.x,b.min.x),b.max.x),Math.min(Math.max(p.y,b.min.y),b.max.y),Math.min(Math.max(p.z,b.min.z),b.max.z));
+  const dx=p.x-_c.x,dy=p.y-_c.y,dz=p.z-_c.z,d2=dx*dx+dy*dy+dz*dz;
+  if(d2>=r*r)continue;
+  const v=new THREE.Vector3();
+  if(d2>1e-10){const d=Math.sqrt(d2);v.set(dx,dy,dz).multiplyScalar((r-d)/d)}
+  else{v.set(0,b.max.y-p.y+r,0)} // centre inside box: lift out through the top
+  if(!out||v.lengthSq()>out.lengthSq())out=v}
+ return out}
+
+// ---------- locomotion ----------
+const vel=new THREE.Vector3(),_h=new THREE.Vector3(),_g=new THREE.Vector3(),_l=new THREE.Vector3(),_d=new THREE.Vector3();
+let coyote=0,grounded=false;
+function step(dt){
+ rig.updateMatrixWorld(true);cam.getWorldPosition(_h);const head=_h.clone();
+ const mv=new THREE.Vector3(),pu=new THREE.Vector3();let n=0;
+ for(const h of hands){h.touch=false;if(!h.gp){h.mesh.visible=false;continue}
+  h.grip.getWorldPosition(_g);const hw=_g.sub(head).multiplyScalar(ARM).add(head);   // virtual long arm
+  _l.copy(hw);rig.worldToLocal(_l);
+  if(h.prev)_d.copy(_l).sub(h.prev).applyQuaternion(rig.quaternion);else _d.set(0,0,0);
+  (h.prev=h.prev||new THREE.Vector3()).copy(_l);
+  const p=collide(hw,HR);
+  if(p){h.touch=true;n++;mv.sub(_d);if(p.lengthSq()>pu.lengthSq())pu.copy(p);hw.add(p);
+   try{h.gp.hapticActuators?.[0]?.pulse(.3,25)}catch(e){}}
+  h.mesh.position.copy(hw);h.mesh.visible=true;h.pos.copy(hw);
+  // buttons
+  const ax=h.gp.axes;
+  if(h.side==='right'&&ax.length>2){const x=ax[2];if(Math.abs(x)>.7&&!h.snap){h.snap=true;turn(x>0?-Math.PI/6:Math.PI/6)}else if(Math.abs(x)<.4)h.snap=false}
+  const jb=h.gp.buttons[4]?.pressed;if(jb&&!h.jump){h.jump=true;if(n||coyote>0||grounded)jump()}else if(!jb)h.jump=false}
+ if(n){mv.divideScalar(n).add(pu);rig.position.add(mv);vel.lerp(mv.clone().divideScalar(Math.max(dt,.004)),.5);
+  if(vel.length()>14)vel.setLength(14);coyote=.2}
+ else{vel.y-=G*dt;vel.multiplyScalar(1-.15*dt);rig.position.addScaledVector(vel,dt);coyote-=dt}
+ // body (feet + head) collision
+ grounded=false;
+ for(let k=0;k<2;k++){rig.updateMatrixWorld(true);cam.getWorldPosition(_h);
+  const pt=k?_h.clone():new THREE.Vector3(_h.x,rig.position.y+.3,_h.z),p=collide(pt,k?.2:.3);
+  if(p){rig.position.add(p);const nr=p.clone().normalize(),vn=vel.dot(nr);if(vn<0)vel.addScaledVector(nr,-vn);if(nr.y>.5&&!k){grounded=true;coyote=.2}}}
+ if(grounded&&!n){const f=Math.exp(-5*dt);vel.x*=f;vel.z*=f}
+ if(rig.position.y<-30){rig.position.set(0,.02,8);vel.set(0,0,0)}
+}
+function jump(){const f=new THREE.Vector3(0,0,-1).applyQuaternion(cam.getWorldQuaternion(new THREE.Quaternion()));f.y=0;f.normalize();
+ vel.set(f.x*2,5,f.z*2);coyote=0;beep(520,.15,'square',.08)}
+function turn(a){rig.updateMatrixWorld(true);const b=cam.getWorldPosition(new THREE.Vector3());rig.rotateY(a);rig.updateMatrixWorld(true);
+ const c=cam.getWorldPosition(new THREE.Vector3());rig.position.x+=b.x-c.x;rig.position.z+=b.z-c.z;hands.forEach(h=>h.prev=null)}
+
+// ---------- multiplayer ----------
+let ws=null,myId=null;const remotes=new Map();
+function nameTag(t){const c=document.createElement('canvas');c.width=256;c.height=64;const g=c.getContext('2d');g.fillStyle='rgba(0,0,0,.55)';g.fillRect(0,0,256,64);g.fillStyle='#fff';g.font='bold 34px sans-serif';g.textAlign='center';g.fillText(t,128,44);
+ const s=new THREE.Sprite(new THREE.SpriteMaterial({map:new THREE.CanvasTexture(c),depthTest:false}));s.scale.set(.5,.125,1);s.renderOrder=9;return s}
+function mkRemote(id,info){const col=new THREE.MeshLambertMaterial({color:info.c}),g=new THREE.Group();
+ const head=new THREE.Mesh(new THREE.SphereGeometry(.15,16,12),col),l=new THREE.Mesh(new THREE.SphereGeometry(.09,12,8),col),r=l.clone();
+ const eyes=new THREE.Mesh(new THREE.BoxGeometry(.18,.04,.04),new THREE.MeshBasicMaterial({color:0x111111}));eyes.position.set(0,.03,-.14);head.add(eyes);
+ const mkLine=()=>new THREE.Line(new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(),new THREE.Vector3()]),new THREE.LineBasicMaterial({color:info.c}));
+ const ll=mkLine(),rl=mkLine(),tag=nameTag(info.n);ll.frustumCulled=rl.frustumCulled=false;
+ scene.add(head,l,r,ll,rl,tag);const o={head,l,r,ll,rl,tag,name:info.n,init:false};remotes.set(id,o);return o}
+function rmRemote(id){const o=remotes.get(id);[o.head,o.l,o.r,o.ll,o.rl,o.tag].forEach(x=>scene.remove(x));remotes.delete(id)}
+function connect(url){try{ws=new WebSocket(url)}catch(e){ws=null;return}
+ ws.onmessage=e=>{const m=JSON.parse(e.data);if(m.t!=='st')return;
+  for(const id of [...remotes.keys()])if(!(id in m.p))rmRemote(id);
+  for(const id in m.p){const info=m.p[id];const o=remotes.get(id)||mkRemote(id,info),d=info.d,k=o.init?.35:1;o.init=true;
+   const hp=new THREE.Vector3(d[0],d[1],d[2]);o.head.position.lerp(hp,k);o.head.quaternion.slerp(new THREE.Quaternion(d[3],d[4],d[5],d[6]),k);
+   o.l.position.lerp(new THREE.Vector3(d[7],d[8],d[9]),k);o.r.position.lerp(new THREE.Vector3(d[10],d[11],d[12]),k);
+   o.tag.position.set(o.head.position.x,o.head.position.y+.3,o.head.position.z);
+   for(const [ln,h] of [[o.ll,o.l],[o.rl,o.r]]){const a=ln.geometry.attributes.position;a.setXYZ(0,o.head.position.x,o.head.position.y-.25,o.head.position.z);a.setXYZ(1,h.position.x,h.position.y,h.position.z);a.needsUpdate=true}}};
+ ws.onclose=()=>{ws=null;[...remotes.keys()].forEach(rmRemote)}}
+let lastSend=0;
+function send(now){if(!ws||ws.readyState!==1||now-lastSend<66)return;lastSend=now;
+ const L=hands.find(h=>h.side==='left'),R=hands.find(h=>h.side==='right');if(!L||!R)return;
+ const q=cam.getWorldQuaternion(new THREE.Quaternion()),p=cam.getWorldPosition(new THREE.Vector3());
+ ws.send(JSON.stringify({t:'u',m:'forest',n:save.name,c:save.skin,d:[p.x,p.y,p.z,q.x,q.y,q.z,q.w,...L.pos.toArray(),...R.pos.toArray()].map(v=>+v.toFixed(3))}))}
+
+// ---------- main loop ----------
+let last=0;
+renderer.setAnimationLoop((now,frame)=>{const dt=Math.min((now-last)/1000||.011,.05);last=now;
+ const inVR=renderer.xr.isPresenting;
+ if(inVR){step(dt);
+  for(const c of coins){if(c.t>0){c.t-=dt;if(c.t<=0)c.m.visible=true;continue}
+   const near=[cam.getWorldPosition(_h),...hands.map(h=>h.pos)].some(p=>p.distanceTo(c.m.position)<.5);
+   if(near){c.m.visible=false;c.t=25;const old=lvl();save.coins++;save.xp+=10;store();drawHud();beep(880,.15);if(lvl()>old)beep(1175,.4,'triangle',.2)}}
+  send(now)}
+ for(const c of coins)c.m.rotation.y+=dt*2;
+ renderer.render(scene,cam)});
+
+// ---------- menu / session ----------
+addEventListener('resize',()=>{if(!renderer.xr.isPresenting){cam.aspect=innerWidth/innerHeight;cam.updateProjectionMatrix();renderer.setSize(innerWidth,innerHeight)}});
+const btn=$('enter');let session=null;
+if(navigator.xr){navigator.xr.isSessionSupported('immersive-vr').then(ok=>{btn.disabled=!ok;btn.textContent=ok?'Enter VR':'VR not supported on this device'})}
+else btn.textContent='WebXR unavailable (use Quest Browser over HTTPS)';
+btn.onclick=async()=>{
+ save.name=($('name').value.trim()||'Player').slice(0,16);save.skin=$('skin').value;store();handMat.color.set(save.skin);
+ ac=ac||new AudioContext();ac.resume();if(!music.on){music.on=1;music()}
+ if($('srv').value.trim()&&!ws)connect($('srv').value.trim());
+ try{session=await navigator.xr.requestSession('immersive-vr',{optionalFeatures:['local-floor']});
+  session.addEventListener('end',()=>{$('menu').style.display='';showStats();hands.forEach(h=>{h.prev=null;h.mesh.visible=false});rig.position.set(0,.02,8);rig.rotation.set(0,0,0);vel.set(0,0,0)});
+  await renderer.xr.setSession(session);$('menu').style.display='none'}
+ catch(e){$('msg').textContent='Could not start VR: '+e.message}};
+</script></body></html>
